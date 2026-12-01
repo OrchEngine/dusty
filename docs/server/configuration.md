@@ -50,6 +50,31 @@ clients that only speak TLS 1.0 or 1.1 are refused.
 
 See [`http.Listener`](../../apidocs/#http.Listener) for the other listener options.
 
+### Adopting a listener and starting paused
+
+A supervisor can own the listening socket and pass it to a child. Set
+`Listener.inherited_fd` to the already-bound descriptor; `Server.open` wraps it
+instead of calling `bind`/`listen`, and the server closes its copy when it
+shuts down. `.address` remains the informational address used for logging and
+`req.listener`.
+
+`ServerConfig.start_paused` opens the listeners and sets `server.ready` without
+starting the accept loops. The child can finish initialization and signal
+readiness, and the supervisor calls `server.promote()` only when it is safe to
+take traffic:
+
+```zig
+var server = http.Server(App).init(allocator, io, .{
+    .listeners = &.{.{ .address = bound_address, .inherited_fd = inherited_fd }},
+    .start_paused = true,
+}, &app);
+```
+
+`drain_behavior` controls a request that arrives on an idle keep-alive
+connection after a graceful shutdown begins. The default, `.serve`, finishes
+that request and closes the connection with `Connection: close`; `.refuse`
+answers 503 instead. Use `.serve` when a rollout must not fail a request.
+
 ## Timeouts
 
 | Field | Default | Description |

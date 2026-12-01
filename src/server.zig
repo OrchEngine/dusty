@@ -138,6 +138,10 @@ pub const Connection = struct {
     /// While a file is sent as a response body, the file reader borrows
     /// what the reader has free past its buffered bytes.
     read_buffer: []u8,
+    /// Set when the connection must close after the current request. The
+    /// drain's `serve` policy sets this for a request that arrives after the
+    /// drain flag, so the peer gets a normal response and then a clean close.
+    force_close: bool = false,
 
     tcp_reader: std.Io.net.Stream.Reader = undefined,
     tcp_writer: std.Io.net.Stream.Writer = undefined,
@@ -443,6 +447,9 @@ pub fn Server(comptime App: type) type {
         /// returned.
         addresses: []const Address = &.{},
         ready: std.Io.Event,
+        /// Set by `promote`. A server started with `start_paused` waits on it
+        /// before spawning accept loops.
+        promote_gate: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
 
@@ -502,6 +509,7 @@ pub fn Server(comptime App: type) type {
                 .busy = .init(.{}),
                 .address = undefined,
                 .ready = .unset,
+                .promote_gate = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
             };
@@ -545,6 +553,13 @@ pub fn Server(comptime App: type) type {
             self._middleware_registry.prepend(&item.node);
 
             return mw;
+        }
+
+        /// Starts the accept loops of a server opened with `start_paused`.
+        /// A no-op for a server that was not paused; safe to call from another
+        /// task after `ready` is set.
+        pub fn promote(self: *Self) void {
+            self.promote_gate.set(self.io);
         }
 
         /// Accepts on every listener in `config.listeners` until canceled, then
@@ -607,6 +622,15 @@ pub fn Server(comptime App: type) type {
             defer self.addresses = &.{};
             self.address = addresses[0];
             self.ready.set(self.io);
+
+            // A paused server is warm but does not accept: the supervisor may
+            // still be checking this generation, and only one generation may
+            // own the listener at cutover.
+            if (self.config.start_paused) {
+                try self.promote_gate.wait(self.io);
+            } else {
+                self.promote_gate.set(self.io);
+            }
 
             for (active) |*l| log.info("Listening on {f}", .{l.address});
 
@@ -696,6 +720,25 @@ pub fn Server(comptime App: type) type {
                         return err;
                     };
                 }
+            }
+
+            if (cfg.inherited_fd) |handle| {
+                // The parent already bound and listened. Wrap its descriptor;
+                // do not call bind/listen again. `Socket.address` is only the
+                // IP metadata, so a Unix listener gets the same placeholder
+                // std uses.
+                const socket_address: std.Io.net.IpAddress = switch (cfg.address) {
+                    .ip => |ip| ip,
+                    .unix => .{ .ip4 = .loopback(0) },
+                };
+                l.server = .{
+                    .socket = .{ .handle = handle, .address = socket_address },
+                    .options = if (std.Io.net.Server.AcceptOptions == void) {} else .{
+                        .mode = .stream,
+                        .protocol = null,
+                    },
+                };
+                return l;
             }
 
             l.server = switch (cfg.address) {
@@ -934,11 +977,22 @@ pub fn Server(comptime App: type) type {
             const was = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
             busy.* = true;
             if (was.draining) {
-                busy.* = false;
-                self.finishRequest();
-                sendBareStatus(connection, "503 Service Unavailable") catch
-                    return connection.getWriteError() orelse error.Unexpected;
-                return .refused;
+                switch (self.config.drain_behavior) {
+                    .serve => {
+                        // Finish the request that raced the drain, then close
+                        // the connection. A 503 here would be a failed request
+                        // in a zero-downtime rollout.
+                        connection.force_close = true;
+                        return .arrived;
+                    },
+                    .refuse => {
+                        busy.* = false;
+                        self.finishRequest();
+                        sendBareStatus(connection, "503 Service Unavailable") catch
+                            return connection.getWriteError() orelse error.Unexpected;
+                        return .refused;
+                    },
+                }
             }
             return .arrived;
         }
@@ -1295,6 +1349,7 @@ pub fn Server(comptime App: type) type {
                 response.head = request.method == .head;
                 response.http10 = request.version_major == 1 and request.version_minor == 0;
                 request.response = &response;
+                if (connection.force_close) response.keepalive = false;
 
                 // Handle Expect header (100-continue)
                 if (request.headers.get("Expect")) |expect| {

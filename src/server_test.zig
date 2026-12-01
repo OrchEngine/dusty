@@ -1905,7 +1905,7 @@ const ClientErrorApp = struct {
     pub fn uncaughtError(res: *dusty.Response, err: anyerror) void {
         const status = if (res.failure) |f| f.status else .internal_server_error;
         res.status = status;
-        res.print(.text, "app {d} {t}", .{ @intFromEnum(status), err }) catch {};
+        res.print(.text, "app {d} {t}", .{ @backingInt(status), err }) catch {};
     }
 
     fn list(_: dusty.Query("page", u32), res: *dusty.Response) void {
@@ -2650,7 +2650,7 @@ fn expectIdleConnectionsClosedOnShutdown(timeout: dusty.ServerConfig.Timeout) !v
     try std.testing.expectError(error.EndOfStream, fresh_reader.interface.fillMore());
 }
 
-test "Server: a request arriving during the shutdown drain is refused, not served" {
+test "Server: a request arriving during the shutdown drain is refused with the refuse policy" {
     const io = std.testing.io;
 
     const sync = struct {
@@ -2663,6 +2663,7 @@ test "Server: a request arriving during the shutdown drain is refused, not serve
     var server = dusty.Server(void).init(std.testing.allocator, io, .{
         .listeners = loopback,
         .timeout = .{ .shutdown = .fromMilliseconds(5000) },
+        .drain_behavior = .refuse,
     }, {});
     defer server.deinit();
 
@@ -2731,6 +2732,95 @@ test "Server: a request arriving during the shutdown drain is refused, not serve
     try writer.interface.flush();
     const resp = try readResponse(&reader.interface, &status, &body);
     try std.testing.expectStringStartsWith(resp.status, "HTTP/1.1 503 ");
+    try std.testing.expectError(error.EndOfStream, reader.interface.fillMore());
+
+    sync.release.set(io);
+    try shutdown_future.await(io);
+}
+
+test "Server: a request arriving during the shutdown drain is served with Connection: close" {
+    const io = std.testing.io;
+
+    const sync = struct {
+        var started: std.Io.Event = .unset;
+        var release: std.Io.Event = .unset;
+    };
+    sync.started = .unset;
+    sync.release = .unset;
+
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{
+        .listeners = loopback,
+        .timeout = .{ .shutdown = .fromMilliseconds(5000) },
+        .drain_behavior = .serve,
+    }, {});
+    defer server.deinit();
+
+    // Holds the drain open until the test lets it go.
+    server.router.get("/slow", struct {
+        fn handle(req: *dusty.Request, res: *dusty.Response) !void {
+            sync.started.set(req.io);
+            try sync.release.wait(req.io);
+            res.body = "slow";
+        }
+    }.handle);
+    server.router.get("/", struct {
+        fn handle(req: *dusty.Request, res: *dusty.Response) !void {
+            _ = req;
+            res.body = "OK";
+        }
+    }.handle);
+
+    var server_future = try io.concurrent(struct {
+        // Spelled out so the future can be named below.
+        fn run(s: *dusty.Server(void)) anyerror!void {
+            try s.run();
+        }
+    }.run, .{&server});
+    defer server_future.cancel(io) catch {};
+
+    try server.ready.wait(io);
+
+    const slow = try server.address.ip.connect(io, .{ .mode = .stream });
+    defer slow.close(io);
+    var slow_write_buf: [256]u8 = undefined;
+    var slow_writer = slow.writer(io, &slow_write_buf);
+    try slow_writer.interface.writeAll("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try slow_writer.interface.flush();
+    try sync.started.wait(io);
+
+    // Idle by the time the drain starts. Its first request is answered
+    // before the shutdown, so the server has accepted it and its handler is
+    // waiting for the next one; connecting alone would leave it racing the
+    // shutdown in the accept queue.
+    const idle = try server.address.ip.connect(io, .{ .mode = .stream });
+    defer idle.close(io);
+    var write_buf: [256]u8 = undefined;
+    var writer = idle.writer(io, &write_buf);
+    var read_buf: [1024]u8 = undefined;
+    var reader = idle.reader(io, &read_buf);
+    var status: [64]u8 = undefined;
+    var body: [16]u8 = undefined;
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try writer.interface.flush();
+    const first = try readResponse(&reader.interface, &status, &body);
+    try std.testing.expectEqualStrings("OK", first.body);
+
+    // The drain blocks on the slow handler, so it runs on a task of its own.
+    var shutdown_future = try io.concurrent(struct {
+        fn run(f: *std.Io.Future(anyerror!void), _io: std.Io) !void {
+            try std.testing.expectError(error.Canceled, f.cancel(_io));
+        }
+    }.run, .{ &server_future, io });
+    defer shutdown_future.cancel(io) catch {};
+    while (!server.busy.load(.acquire).draining) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try writer.interface.flush();
+    const resp = try readResponse(&reader.interface, &status, &body);
+    try std.testing.expectStringStartsWith(resp.status, "HTTP/1.1 200 ");
+    try std.testing.expectEqualStrings("OK", resp.body);
     try std.testing.expectError(error.EndOfStream, reader.interface.fillMore());
 
     sync.release.set(io);
@@ -3522,4 +3612,71 @@ test "Server: an idle keepalive connection is cut off by timeout.keepalive" {
 
     try std.testing.expect(elapsed >= 100);
     try std.testing.expect(elapsed < 3000);
+}
+
+test "Server: adopts an inherited listener and waits for promote" {
+    const io = std.testing.io;
+
+    const Sync = struct {
+        var started: std.Io.Event = .unset;
+    };
+    Sync.started = .unset;
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const bound = try addr.listen(io, .{});
+    // Ownership of the listening descriptor moves to the server; do not call
+    // `bound.deinit`, which would close it a second time.
+    const listeners = [_]dusty.Listener{.{
+        .address = .{ .ip = bound.socket.address },
+        .inherited_fd = bound.socket.handle,
+    }};
+
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{
+        .listeners = &listeners,
+        .start_paused = true,
+    }, {});
+    defer server.deinit();
+
+    server.router.get("/", struct {
+        fn handle(req: *dusty.Request, res: *dusty.Response) !void {
+            Sync.started.set(req.io);
+            res.body = "OK";
+        }
+    }.handle);
+
+    var server_future = try io.concurrent(struct {
+        fn run(s: *dusty.Server(void)) anyerror!void {
+            try s.run();
+        }
+    }.run, .{&server});
+    defer server_future.cancel(io) catch {};
+
+    try server.ready.wait(io);
+
+    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    defer stream.shutdown(io, .both) catch {};
+
+    var write_buf: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try writer.interface.flush();
+
+    // Warm but unpromoted: the request is queued, not handled.
+    const poll_timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(50),
+        .clock = .awake,
+    } };
+    try std.testing.expectError(error.Timeout, Sync.started.waitTimeout(io, poll_timeout));
+
+    server.promote();
+    try Sync.started.wait(io);
+
+    var read_buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    var status: [64]u8 = undefined;
+    var body: [16]u8 = undefined;
+    const resp = try readResponse(&reader.interface, &status, &body);
+    try std.testing.expectStringStartsWith(resp.status, "HTTP/1.1 200 ");
+    try std.testing.expectEqualStrings("OK", resp.body);
 }

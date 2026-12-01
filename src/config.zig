@@ -102,7 +102,18 @@ pub const Address = union(enum) {
 /// each with its own TLS, so one server can serve HTTPS on 443 and plain
 /// HTTP on 80.
 pub const Listener = struct {
+    /// Used for logging and `Request.listener`. When `inherited_fd` is set the
+    /// socket is already bound and this is informational; it should be the
+    /// address the parent bound, not a request to bind again.
     address: Address,
+    /// An already-bound and listening socket adopted from the parent process.
+    /// `Server.open` wraps this descriptor instead of calling `bind`/`listen`;
+    /// the server owns the descriptor and closes it when it shuts down. The
+    /// parent keeps its own copy, so closing this one does not close the
+    /// parent's listener.
+    ///
+    /// POSIX only. The descriptor must be a stream socket in listening mode.
+    inherited_fd: ?std.Io.net.Socket.Handle = null,
     /// When set, every connection accepted here is TLS. Requires the `tls`
     /// build option; with TLS compiled out, setting this fails `Server.run`.
     tls: ?ServerConfig.Tls = null,
@@ -160,6 +171,8 @@ test "Listener.acceptorCount: log2 of the CPUs, at least two, unless given" {
 }
 
 pub const ServerConfig = struct {
+    pub const DrainBehavior = enum { serve, refuse };
+
     timeout: Timeout = .{},
     request: Request = .{},
     response: Response = .{},
@@ -168,6 +181,15 @@ pub const ServerConfig = struct {
     /// the server's life, and requests point back into it through
     /// `Request.listener`.
     listeners: []const Listener = &default_listeners,
+    /// Open the listeners and set `ready`, but do not spawn the accept loops
+    /// until `Server.promote` is called. This is the warm state a supervisor
+    /// uses: the child has initialized but must not take traffic until the
+    /// supervisor promotes it.
+    start_paused: bool = false,
+    /// What to do with a request that arrives on an idle keep-alive connection
+    /// after the drain has begun. `serve` finishes that request and closes the
+    /// connection; `refuse` answers 503. `serve` is the zero-downtime policy.
+    drain_behavior: DrainBehavior = .serve,
     /// Number of reverse-proxy hops between the server and the client. Zero
     /// reports the socket peer and ignores `X-Forwarded-For`. A positive
     /// value selects that address from the right of the forwarding chain:

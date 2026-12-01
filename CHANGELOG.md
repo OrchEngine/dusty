@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `Listener.inherited_fd` adopts an already-bound listening socket from a parent process, and `ServerConfig.start_paused` with `Server.promote()` keeps the server warm without accepting until the parent promotes it.
+- `ServerConfig.drain_behavior` controls a request that arrives on an idle keep-alive connection after a graceful shutdown begins. `.serve` (the default) finishes it and closes the connection; `.refuse` answers 503.
 - `request.arena_retain_limit` and `ws.arena_retain_limit`, the most memory a request's arena and a WebSocket's message arena keep for the next request or message. Both default to 1 MiB; what a larger request or message grew them past is given back.
 - `req.started_at`, when the request arrived by the wall clock. The response's `Date` header is made from it, so the clock is read once per request.
 
